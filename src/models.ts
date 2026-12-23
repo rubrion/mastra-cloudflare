@@ -54,16 +54,43 @@ export interface AiBinding {
  * which the provider turns into `reasoning_effort`, and these models stop
  * thinking whenever it is present at all.
  */
-export function workersAI(binding: AiBinding, model: string, { thinking }: { thinking?: boolean } = {}): Model {
-	const ai = {
-		run: (m: string, inputs: Record<string, unknown>, options?: unknown) => {
-			if (thinking === undefined) return binding.run(m, inputs, options);
-			const { reasoning_effort: _ignored, ...rest } = inputs;
-			const kwargs = { ...(inputs.chat_template_kwargs as object | undefined), enable_thinking: thinking };
-			return binding.run(m, { ...(thinking ? rest : inputs), chat_template_kwargs: kwargs }, options);
-		},
+export interface WorkersAIOptions {
+	thinking?: boolean;
+	/**
+	 * Route the call through this AI Gateway (logs, spend limits, and for
+	 * third-party models Unified Billing). Without it, `@cf/` models go straight
+	 * to Workers AI and catalog slugs use the account's "default" gateway.
+	 */
+	gateway?: { id: string };
+	/**
+	 * Wire-format plugins for third-party catalog slugs ("anthropic/…",
+	 * "openai/…", "google/…"), from `workers-ai-provider/openai` and
+	 * `workers-ai-provider/anthropic`. Leave unset for `@cf/` models only.
+	 */
+	providers?: unknown[];
+	/** Spend attribution on the gateway log (catalog slugs only). */
+	metadata?: Record<string, string | number | boolean>;
+}
+
+export function workersAI(binding: AiBinding, model: string, { thinking, gateway, providers, metadata }: WorkersAIOptions = {}): Model {
+	// Only `run` changes; the rest of the binding (gateway(), …) stays reachable for
+	// the catalog routing, which uses more than `run`.
+	const run = (m: string, inputs: Record<string, unknown>, options?: unknown) => {
+		if (thinking === undefined || !m.startsWith('@cf/')) return binding.run.call(binding, m, inputs, options);
+		const { reasoning_effort: _ignored, ...rest } = inputs;
+		const kwargs = { ...(inputs.chat_template_kwargs as object | undefined), enable_thinking: thinking };
+		return binding.run.call(binding, m, { ...(thinking ? rest : inputs), chat_template_kwargs: kwargs }, options);
 	};
-	return withoutChannels(createWorkersAI({ binding: ai as unknown as Ai })(model as Parameters<ReturnType<typeof createWorkersAI>>[0]) as unknown as Model);
+	const ai = new Proxy(binding as object, {
+		get: (t, k) => {
+			if (k === 'run') return run;
+			const v = Reflect.get(t, k);
+			return typeof v === 'function' ? v.bind(t) : v;
+		},
+	});
+	const factory = createWorkersAI({ binding: ai as unknown as Ai, ...(gateway ? { gateway } : {}), ...(providers ? { providers } : {}) } as Parameters<typeof createWorkersAI>[0]);
+	const settings = !model.startsWith('@cf/') && metadata ? { metadata } : undefined;
+	return withoutChannels((factory as unknown as (m: string, s?: unknown) => unknown)(model, settings) as Model);
 }
 
 /** Provider options that switch a Workers AI reasoning model's thinking on or off. */
